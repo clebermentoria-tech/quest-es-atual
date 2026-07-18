@@ -1,0 +1,596 @@
+class SupabaseClient {
+    constructor(url, key) {
+        this.url = url.replace(/\/$/, '');
+        this.key = key;
+        this.headers = {
+            'apikey': key,
+            'Authorization': `Bearer ${key}`,
+            'Content-Type': 'application/json',
+            'Prefer': 'return=representation'
+        };
+        this.ws = null;
+        this.wsCallbacks = {};
+        this.wsConnected = false;
+        this.wsReconnectDelay = 1000;
+        this.wsMaxReconnectDelay = 30000;
+    }
+
+    async request(table, method, options = {}) {
+        const { id, body, query, order, limit, single } = options;
+        let endpoint = `${this.url}/rest/v1/${table}`;
+        if (id) endpoint += `?id=eq.${encodeURIComponent(id)}`;
+        else if (query) {
+            const qs = Object.entries(query)
+                .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+                .join('&');
+            endpoint += `?${qs}`;
+        }
+        if (order) endpoint += (endpoint.includes('?') ? '&' : '?') + `order=${order}`;
+        if (limit) endpoint += (endpoint.includes('?') ? '&' : '?') + `limit=${limit}`;
+
+        const opts = { method, headers: { ...this.headers } };
+        if (body) opts.body = JSON.stringify(body);
+        if (single) opts.headers['Accept'] = 'application/vnd.pgrst.object+json';
+
+        const res = await fetch(endpoint, opts);
+        if (!res.ok) {
+            const err = await res.text().catch(() => res.statusText);
+            throw new Error(`Supabase ${method} ${table}: ${res.status} ${err}`);
+        }
+        if (res.status === 204) return null;
+        return res.json();
+    }
+
+    select(table, options = {}) { return this.request(table, 'GET', options); }
+    insert(table, body) { return this.request(table, 'POST', { body }); }
+    update(table, id, body) { return this.request(table, 'PATCH', { id, body }); }
+    delete(table, id) { return this.request(table, 'DELETE', { id }); }
+
+    // Realtime via WebSocket
+    connectRealtime() {
+        if (this.ws?.readyState === WebSocket.OPEN) return;
+        const wsUrl = this.url.replace('https://', 'wss://').replace('http://', 'ws://') +
+            `/realtime/v1/websocket?apikey=${this.key}&vsn=2.0.0`;
+        this.ws = new WebSocket(wsUrl);
+
+        this.ws.onopen = () => {
+            this.wsConnected = true;
+            this.wsReconnectDelay = 1000;
+            updateSyncStatus('online');
+            Object.keys(this.wsCallbacks).forEach(channel => this._joinChannel(channel));
+        };
+
+        this.ws.onmessage = (ev) => {
+            const msg = JSON.parse(ev.data);
+            if (msg.event === 'phx_reply' && msg.payload?.status === 'ok') return;
+            if (msg.event === 'INSERT' || msg.event === 'UPDATE' || msg.event === 'DELETE') {
+                const channel = msg.topic?.replace('realtime:', '');
+                if (this.wsCallbacks[channel]) this.wsCallbacks[channel](msg.payload);
+            }
+        };
+
+        this.ws.onclose = () => {
+            this.wsConnected = false;
+            updateSyncStatus('offline');
+            setTimeout(() => this.connectRealtime(), this.wsReconnectDelay);
+            this.wsReconnectDelay = Math.min(this.wsReconnectDelay * 2, this.wsMaxReconnectDelay);
+        };
+
+        this.ws.onerror = () => { updateSyncStatus('offline'); };
+    }
+
+    _joinChannel(table) {
+        if (!this.wsConnected || !this.ws) return;
+        this.ws.send(JSON.stringify({
+            topic: `realtime:${table}`,
+            event: 'phx_join',
+            payload: { config: { postgres_changes: [{ event: '*', schema: 'public', table }] } },
+            ref: Date.now()
+        }));
+    }
+
+    subscribe(table, callback) {
+        this.wsCallbacks[table] = callback;
+        this.connectRealtime();
+        this._joinChannel(table);
+    }
+
+    unsubscribe(table) {
+        delete this.wsCallbacks[table];
+        if (this.wsConnected && this.ws) {
+            this.ws.send(JSON.stringify({
+                topic: `realtime:${table}`,
+                event: 'phx_leave',
+                payload: {},
+                ref: Date.now()
+            }));
+        }
+    }
+}
+
+// ==================== CONFIGURAÇÃO SUPABASE ====================
+const SUPABASE_URL = 'https://aslbgpaiqqruvhkgwqnn.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_Bx_XlFjSF1ckEzcA6KR-Jw_mH2GsZj_';
+
+const supabase = new SupabaseClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+let db = { users: [], questions: [], history: {}, suggestions: [] };
+let currentUser = null;
+
+async function loadAllData() {
+    updateSyncStatus('syncing');
+    try {
+        const [users, questions, suggestions] = await Promise.all([
+            supabase.select('users', { order: 'matricula' }),
+            supabase.select('questions', { order: 'id' }),
+            supabase.select('suggestions', { order: 'date.desc' })
+        ]);
+
+        db.users = users || [];
+        db.questions = (questions || []).map(q => ({
+            ...q,
+            alternatives: typeof q.alternatives === 'string' ? JSON.parse(q.alternatives) : q.alternatives
+        }));
+        db.suggestions = suggestions || [];
+
+        if (currentUser) await loadUserHistory();
+        updateSyncStatus('online');
+    } catch (err) {
+        console.error('Erro ao carregar dados:', err);
+        updateSyncStatus('offline');
+        showToast('Erro ao sincronizar com o servidor.', 'error');
+    }
+}
+
+async function loadUserHistory() {
+    if (!currentUser) return;
+    try {
+        const rows = await supabase.select('history', {
+            query: { user_matricula: `eq.${currentUser.matricula}` }
+        });
+        const h = {};
+        (rows || []).forEach(r => {
+            h[r.question_id] = { selected: r.selected, correct: r.correct, date: r.answered_at };
+        });
+        db.history[currentUser.matricula] = h;
+    } catch (e) {
+        console.error('Erro ao carregar histórico:', e);
+    }
+}
+function setupRealtime() {
+    // Questões em tempo real
+    supabase.subscribe('questions', (payload) => {
+        const { eventType, new: newRow, old: oldRow } = payload;
+        if (eventType === 'INSERT') {
+            const q = { ...newRow, alternatives: typeof newRow.alternatives === 'string' ? JSON.parse(newRow.alternatives) : newRow.alternatives };
+            db.questions.push(q);
+            db.questions.sort((a, b) => a.id - b.id);
+            showToast(`Nova questão #${q.id} adicionada em tempo real!`, 'info');
+        } else if (eventType === 'UPDATE') {
+            const idx = db.questions.findIndex(q => q.id === newRow.id);
+            if (idx !== -1) {
+                db.questions[idx] = { ...newRow, alternatives: typeof newRow.alternatives === 'string' ? JSON.parse(newRow.alternatives) : newRow.alternatives };
+                showToast(`Questão #${newRow.id} atualizada em tempo real!`, 'info');
+            }
+        } else if (eventType === 'DELETE') {
+            db.questions = db.questions.filter(q => q.id !== oldRow.id);
+            showToast(`Questão #${oldRow.id} removida em tempo real!`, 'info');
+        }
+        populateDisciplineFilter();
+        renderQuestions();
+        renderAdminQuestions();
+    });
+
+    // Usuários em tempo real
+    supabase.subscribe('users', (payload) => {
+        const { eventType, new: newRow, old: oldRow } = payload;
+        if (eventType === 'INSERT') {
+            db.users.push(newRow);
+            showToast(`Novo usuário ${newRow.nome_guerra} cadastrado!`, 'info');
+        } else if (eventType === 'UPDATE') {
+            const idx = db.users.findIndex(u => u.matricula === newRow.matricula);
+            if (idx !== -1) db.users[idx] = newRow;
+        } else if (eventType === 'DELETE') {
+            db.users = db.users.filter(u => u.matricula !== oldRow.matricula);
+        }
+        renderAdmin();
+    });
+
+    // Sugestões em tempo real
+    supabase.subscribe('suggestions', (payload) => {
+        const { eventType, new: newRow, old: oldRow } = payload;
+        if (eventType === 'INSERT') {
+            db.suggestions.unshift(newRow);
+            showToast('Nova sugestão recebida em tempo real!', 'info');
+        } else if (eventType === 'DELETE') {
+            db.suggestions = db.suggestions.filter(s => s.id !== oldRow.id);
+        }
+        renderSuggestions();
+    });
+
+    // Histórico em tempo real (apenas do usuário logado)
+    supabase.subscribe('history', (payload) => {
+        const { eventType, new: newRow } = payload;
+        if (eventType === 'INSERT' && currentUser && newRow.user_matricula === currentUser.matricula) {
+            db.history[currentUser.matricula][newRow.question_id] = {
+                selected: newRow.selected,
+                correct: newRow.correct,
+                date: newRow.answered_at
+            };
+            renderQuestions();
+            renderPerformance();
+        }
+    });
+}
+async function handleLogin(e) {
+    e.preventDefault();
+    const matricula = document.getElementById('matricula').value.trim().toLowerCase();
+    const senha = document.getElementById('senha').value;
+    const btn = document.getElementById('loginBtn');
+    const btnText = document.getElementById('loginBtnText');
+
+    btn.disabled = true;
+    btnText.textContent = 'Verificando...';
+
+    try {
+        const users = await supabase.select('users', {
+            query: { matricula: `eq.${matricula}`, ativo: 'eq.true' }
+        });
+
+        const user = users?.[0];
+        if (!user || user.senha !== senha) {
+            showToast('Matrícula ou senha incorretas.', 'error');
+            btn.disabled = false;
+            btnText.textContent = 'Acessar Plataforma';
+            return;
+        }
+
+        // Atualiza acessos no servidor
+        await supabase.update('users', user.matricula, {
+            acessos: (user.acessos || 0) + 1,
+            ultimo_acesso: new Date().toISOString()
+        });
+
+        currentUser = { ...user, acessos: (user.acessos || 0) + 1 };
+        sessionStorage.setItem('cfoip_session', user.matricula);
+
+        await loadUserHistory();
+        enterApp();
+        showToast(`Bem-vindo(a), ${user.nome_guerra}!`, 'success');
+    } catch (err) {
+        console.error(err);
+        showToast('Erro ao conectar com o servidor. Tente novamente.', 'error');
+        btn.disabled = false;
+        btnText.textContent = 'Acessar Plataforma';
+    }
+}
+
+function logout() {
+    currentUser = null;
+    sessionStorage.removeItem('cfoip_session');
+    supabase.unsubscribe('questions');
+    supabase.unsubscribe('users');
+    supabase.unsubscribe('suggestions');
+    supabase.unsubscribe('history');
+    // ... resto do logout
+}
+async function confirmAnswer(questionId) {
+    const card = document.getElementById('qcard-' + questionId);
+    if (!card || !card.dataset.selectedLetter) return;
+    const letter = card.dataset.selectedLetter;
+    const answers = userHistory();
+    if (answers[questionId]) return;
+
+    const question = db.questions.find(q => q.id === questionId);
+    if (!question) return;
+
+    const correct = letter === question.correct;
+    const now = new Date().toISOString();
+
+    try {
+        await supabase.insert('history', {
+            user_matricula: currentUser.matricula,
+            question_id: questionId,
+            selected: letter,
+            correct: correct,
+            answered_at: now
+        });
+
+        answers[questionId] = { selected: letter, correct: correct, date: now };
+        showToast(correct ? 'Resposta Correta! Parabéns!' : 'Resposta Incorreta. Veja o comentário.', correct ? 'success' : 'error');
+        renderQuestions();
+        const newCard = document.getElementById('qcard-' + questionId);
+        if (newCard) newCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (err) {
+        console.error(err);
+        showToast('Erro ao salvar resposta. Tente novamente.', 'error');
+    }
+}
+async function adminAddUser(e) {
+    e.preventDefault();
+    const matricula = document.getElementById('newUserMatricula').value.trim().toLowerCase();
+    const nome = document.getElementById('newUserNome').value.trim();
+    const senha = document.getElementById('newUserSenha').value;
+
+    if (!matricula || !nome || !senha) {
+        showToast('Preencha todos os campos obrigatórios.', 'error');
+        return;
+    }
+    if (db.users.some(u => u.matricula.toLowerCase() === matricula)) {
+        showToast('Já existe um usuário com essa matrícula.', 'error');
+        return;
+    }
+
+    try {
+        await supabase.insert('users', {
+            matricula: matricula,
+            nome_guerra: nome,
+            senha: senha,
+            role: 'user',
+            ativo: true,
+            acessos: 0,
+            ultimo_acesso: null,
+            criado_em: new Date().toISOString()
+        });
+        e.target.reset();
+        showToast(`Usuário ${nome} cadastrado com sucesso!`, 'success');
+    } catch (err) {
+        showToast('Erro ao cadastrar usuário: ' + err.message, 'error');
+    }
+}
+
+async function toggleUserActive(matricula) {
+    const u = db.users.find(x => x.matricula === matricula);
+    if (!u) return;
+    try {
+        await supabase.update('users', matricula, { ativo: !u.ativo });
+        u.ativo = !u.ativo;
+        renderAdmin();
+        showToast(`Usuário ${u.nome_guerra} ${u.ativo ? 'ativado' : 'desativado'}.`, 'info');
+    } catch (err) {
+        showToast('Erro ao atualizar usuário.', 'error');
+    }
+}
+
+async function askDeleteUser(matricula) {
+    const u = db.users.find(x => x.matricula === matricula);
+    if (!u) return;
+    openModal(
+        '<i class="fas fa-triangle-exclamation" style="color: var(--danger);"></i> Excluir Usuário',
+        `Excluir o usuário <strong>${escapeHtml(u.nome_guerra)}</strong>?`,
+        async () => {
+            try {
+                await supabase.delete('users', matricula);
+                db.users = db.users.filter(x => x.matricula !== matricula);
+                delete db.history[matricula];
+                renderAdmin();
+                showToast('Usuário excluído.', 'success');
+            } catch (err) {
+                showToast('Erro ao excluir usuário.', 'error');
+            }
+        }
+    );
+}
+async function adminAddQuestion(e) {
+    e.preventDefault();
+    const q = {
+        discipline: document.getElementById('qDiscipline').value.trim(),
+        text: document.getElementById('qText').value.trim(),
+        alternatives: JSON.stringify(['A','B','C','D','E'].map(L => ({
+            letter: L, text: document.getElementById('qAlt' + L).value.trim()
+        }))),
+        correct: document.getElementById('qCorrect').value,
+        justification: document.getElementById('qJustification').value.trim()
+    };
+
+    try {
+        const result = await supabase.insert('questions', q);
+        const inserted = Array.isArray(result) ? result[0] : result;
+        db.questions.push({
+            ...inserted,
+            alternatives: typeof inserted.alternatives === 'string' ? JSON.parse(inserted.alternatives) : inserted.alternatives
+        });
+        e.target.reset();
+        populateDisciplineFilter();
+        renderAdminQuestions();
+        renderQuestions();
+        showToast(`Questão #${inserted.id} adicionada com sucesso!`, 'success');
+    } catch (err) {
+        showToast('Erro ao adicionar questão: ' + err.message, 'error');
+    }
+}
+
+async function saveEditQuestion() {
+    const id = parseInt(document.getElementById('editQId').value);
+    const q = db.questions.find(x => x.id === id);
+    if (!q) return;
+
+    const body = {
+        discipline: document.getElementById('editQDiscipline').value.trim(),
+        text: document.getElementById('editQText').value.trim(),
+        correct: document.getElementById('editQCorrect').value,
+        alternatives: JSON.stringify([
+            { letter: 'A', text: document.getElementById('editQAltA').value.trim() },
+            { letter: 'B', text: document.getElementById('editQAltB').value.trim() },
+            { letter: 'C', text: document.getElementById('editQAltC').value.trim() },
+            { letter: 'D', text: document.getElementById('editQAltD').value.trim() },
+            { letter: 'E', text: document.getElementById('editQAltE').value.trim() }
+        ]),
+        justification: document.getElementById('editQJustification').value.trim()
+    };
+
+    try {
+        await supabase.update('questions', id, body);
+        const idx = db.questions.findIndex(x => x.id === id);
+        if (idx !== -1) {
+            db.questions[idx] = { ...db.questions[idx], ...body, alternatives: JSON.parse(body.alternatives) };
+        }
+        closeEditQuestion();
+        populateDisciplineFilter();
+        renderAdminQuestions();
+        renderQuestions();
+        showToast(`Questão #${id} atualizada com sucesso!`, 'success');
+    } catch (err) {
+        showToast('Erro ao atualizar questão: ' + err.message, 'error');
+    }
+}
+
+async function askDeleteQuestion(id) {
+    openModal(
+        '<i class="fas fa-triangle-exclamation" style="color: var(--danger);"></i> Excluir Questão',
+        `Excluir a questão <strong>#${id}</strong>?`,
+        async () => {
+            try {
+                await supabase.delete('questions', id);
+                db.questions = db.questions.filter(q => q.id !== id);
+                populateDisciplineFilter();
+                renderAdminQuestions();
+                renderQuestions();
+                showToast('Questão excluída.', 'success');
+            } catch (err) {
+                showToast('Erro ao excluir questão.', 'error');
+            }
+        }
+    );
+}
+async function performRename(oldName, newName) {
+    try {
+        // Busca todas as questões da disciplina antiga
+        const toUpdate = db.questions.filter(q => q.discipline === oldName);
+        for (const q of toUpdate) {
+            await supabase.update('questions', q.id, { discipline: newName });
+        }
+        
+        db.questions.forEach(q => { if (q.discipline === oldName) q.discipline = newName; });
+        document.getElementById('renameOldDiscipline').value = '';
+        document.getElementById('renameNewDiscipline').value = '';
+        populateDisciplineFilter();
+        renderAdminQuestions();
+        renderQuestions();
+        showToast(`${toUpdate.length} questão(ões) atualizada(s). Disciplina renomeada!`, 'success');
+    } catch (err) {
+        showToast('Erro ao renomear disciplina: ' + err.message, 'error');
+    }
+}
+async function processBatchImport() {
+    const raw = document.getElementById('importTextarea').value.trim();
+    const resultBox = document.getElementById('importResult');
+    if (!raw) {
+        resultBox.className = 'import-result show err';
+        resultBox.innerHTML = '<i class="fas fa-exclamation-circle"></i> Nenhum conteúdo para importar.';
+        return;
+    }
+
+    let items = [];
+    try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) items = parsed;
+    } catch (e) {
+        // CSV fallback
+        const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+        lines.forEach((line, i) => {
+            const p = line.split(';').map(x => x.trim());
+            if (p.length < 8) return;
+            items.push({
+                discipline: p[0], text: p[1],
+                alternatives: [
+                    { letter: 'A', text: p[2] }, { letter: 'B', text: p[3] }, { letter: 'C', text: p[4] },
+                    { letter: 'D', text: p[5] }, { letter: 'E', text: p[6] }
+                ],
+                correct: p[7], justification: p[8] || ''
+            });
+        });
+    }
+
+    const valid = [], errors = [];
+    items.forEach((item, i) => {
+        if (!item.discipline) { errors.push(`Item ${i+1}: disciplina ausente.`); return; }
+        if (!item.text) { errors.push(`Item ${i+1}: enunciado ausente.`); return; }
+        if (!item.alternatives || item.alternatives.length !== 5) {
+            errors.push(`Item ${i+1}: são obrigatórias 5 alternativas.`); return;
+        }
+        if (!['A','B','C','D','E'].includes(item.correct)) {
+            errors.push(`Item ${i+1}: gabarito inválido.`); return;
+        }
+        if (!item.justification) item.justification = 'Gabarito: alternativa ' + item.correct + '.';
+        valid.push({
+            discipline: item.discipline,
+            text: item.text,
+            alternatives: JSON.stringify(item.alternatives),
+            correct: item.correct,
+            justification: item.justification
+        });
+    });
+
+    if (valid.length) {
+        try {
+            for (const q of valid) {
+                await supabase.insert('questions', q);
+            }
+            document.getElementById('importTextarea').value = '';
+            document.getElementById('importFile').value = '';
+            showToast(`${valid.length} questão(ões) importada(s)!`, 'success');
+        } catch (err) {
+            errors.push('Erro no servidor: ' + err.message);
+        }
+    }
+
+    resultBox.className = 'import-result show ' + (errors.length && !valid.length ? 'err' : 'ok');
+    resultBox.innerHTML = `<i class="fas fa-${valid.length ? 'check-circle' : 'exclamation-circle'}"></i>
+        <strong>${valid.length}</strong> importada(s).${errors.length ? `<br><strong>${errors.length}</strong> erro(s):<br>• ${errors.map(escapeHtml).join('<br>• ')}` : ''}`;
+}
+async function submitSuggestion(e) {
+    e.preventDefault();
+    const sugg = {
+        author: document.getElementById('suggName').value.trim(),
+        discipline: document.getElementById('suggDiscipline').value,
+        text: document.getElementById('suggText').value.trim(),
+        notes: document.getElementById('suggNotes').value.trim(),
+        date: new Date().toISOString()
+    };
+
+    try {
+        await supabase.insert('suggestions', sugg);
+        document.getElementById('suggestionForm').reset();
+        showToast('Sugestão enviada com sucesso!', 'success');
+    } catch (err) {
+        showToast('Erro ao enviar sugestão: ' + err.message, 'error');
+    }
+}
+async function resetProgress() {
+    try {
+        // Deleta todo o histórico do usuário no Supabase
+        const rows = await supabase.select('history', {
+            query: { user_matricula: `eq.${currentUser.matricula}` }
+        });
+        for (const row of (rows || [])) {
+            await supabase.delete('history', row.id);
+        }
+        
+        db.history[currentUser.matricula] = {};
+        renderQuestions();
+        renderPerformance();
+        showToast('Histórico apagado. Bom treino!', 'success');
+    } catch (err) {
+        showToast('Erro ao apagar histórico: ' + err.message, 'error');
+    }
+}
+async function init() {
+    await loadAllData();
+    
+    const sessionMat = sessionStorage.getItem('cfoip_session');
+    if (sessionMat) {
+        const u = db.users.find(x => x.matricula === sessionMat && x.ativo);
+        if (u) {
+            currentUser = u;
+            await loadUserHistory();
+            enterApp();
+        }
+    }
+}
+
+init();
+
+// Event listeners dos modais
+document.getElementById('modalOverlay').addEventListener('click', e => { if (e.target.id === 'modalOverlay') closeModal(); });
+document.getElementById('editUserOverlay').addEventListener('click', e => { if (e.target.id === 'editUserOverlay') closeEditUser(); });
+document.getElementById('editQuestionOverlay').addEventListener('click', e => { if (e.target.id === 'editQuestionOverlay') closeEditQuestion(); });
